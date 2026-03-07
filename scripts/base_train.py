@@ -62,6 +62,10 @@ parser.add_argument("--embedding-lr", type=float, default=0.3, help="learning ra
 parser.add_argument("--unembedding-lr", type=float, default=0.004, help="learning rate for unembedding parameters (Adam)")
 parser.add_argument("--weight-decay", type=float, default=0.2, help="cautious weight decay for the Muon optimizer (for weights)")
 parser.add_argument("--matrix-lr", type=float, default=0.02, help="learning rate for matrix parameters (Muon)")
+parser.add_argument("--attn-qkv-lr-mul", type=float, default=1.0, help="Muon LR multiplier for attention QKV matrices")
+parser.add_argument("--attn-proj-lr-mul", type=float, default=1.0, help="Muon LR multiplier for attention projection matrices")
+parser.add_argument("--mlp-fc-lr-mul", type=float, default=1.0, help="Muon LR multiplier for MLP c_fc matrices")
+parser.add_argument("--mlp-proj-lr-mul", type=float, default=1.0, help="Muon LR multiplier for MLP c_proj matrices")
 parser.add_argument("--scalar-lr", type=float, default=0.5, help="learning rate for scalars (resid_lambdas, x0_lambdas)")
 parser.add_argument("--adam-beta1", type=float, default=0.8, help="Adam beta1 for embedding/unembedding")
 parser.add_argument("--adam-beta2", type=float, default=0.95, help="Adam beta2 for embedding/unembedding")
@@ -240,6 +244,58 @@ def disable_fp8(model):
 orig_model = model # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
 model = torch.compile(model, dynamic=False) # the inputs to model will never change shape so dynamic=False is safe
 
+muon_roles = ("attn_qkv", "attn_proj", "mlp_fc", "mlp_proj", "default")
+
+def build_muon_param_buckets(model):
+    buckets = {role: [] for role in muon_roles}
+    for name, param in model.transformer.h.named_parameters():
+        buckets[GPT._get_muon_role(name, param)].append(param)
+    return buckets
+
+def snapshot_muon_params(muon_param_buckets):
+    snapshots = {}
+    for role, params in muon_param_buckets.items():
+        if not params:
+            continue
+        cpu_params = []
+        param_sq_sum = torch.tensor(0.0, dtype=torch.float64)
+        numel = 0
+        for param in params:
+            cpu_param = param.detach().cpu()
+            cpu_params.append(cpu_param)
+            param_sq_sum += cpu_param.float().square().sum(dtype=torch.float64)
+            numel += cpu_param.numel()
+        snapshots[role] = dict(params=cpu_params, param_sq_sum=param_sq_sum, numel=numel)
+    return snapshots
+
+def compute_muon_delta_metrics(muon_param_buckets, muon_snapshots):
+    metrics = {}
+    for role, snapshot in muon_snapshots.items():
+        update_sq_sum = torch.tensor(0.0, dtype=torch.float64)
+        for before, param in zip(snapshot["params"], muon_param_buckets[role]):
+            after = param.detach().cpu()
+            update_sq_sum += (after.float() - before.float()).square().sum(dtype=torch.float64)
+        numel = snapshot["numel"]
+        param_rms = (snapshot["param_sq_sum"] / numel).sqrt()
+        update_rms = (update_sq_sum / numel).sqrt()
+        metrics[f"muon/{role}/param_rms"] = param_rms.item()
+        metrics[f"muon/{role}/update_rms"] = update_rms.item()
+        metrics[f"muon/{role}/update_to_param_rms"] = (update_rms / param_rms).item()
+    return metrics
+
+def get_muon_optimizer_metrics(optimizer):
+    metrics = {}
+    for group in optimizer.param_groups:
+        if group["kind"] != "muon":
+            continue
+        role = group["role"]
+        lr_mul = group.get("lr_mul", 1.0)
+        metrics[f"muon/{role}/lr"] = group["lr"] * lr_mul
+        metrics[f"muon/{role}/lr_mul"] = lr_mul
+        metrics[f"muon/{role}/momentum"] = group["momentum"]
+        metrics[f"muon/{role}/weight_decay"] = group["weight_decay"]
+    return metrics
+
 # -----------------------------------------------------------------------------
 # Scaling laws and muP extrapolations to determine the optimal training horizon, batch size, learning rates, weight decay.
 
@@ -309,11 +365,19 @@ optimizer = model.setup_optimizer(
     # Muon hyperparameters
     matrix_lr=args.matrix_lr * batch_lr_scale,
     weight_decay=weight_decay_scaled,
+    muon_lr_muls=dict(
+        attn_qkv=args.attn_qkv_lr_mul,
+        attn_proj=args.attn_proj_lr_mul,
+        mlp_fc=args.mlp_fc_lr_mul,
+        mlp_proj=args.mlp_proj_lr_mul,
+    ),
 )
 
 if resuming:
     optimizer.load_state_dict(optimizer_data)
     del optimizer_data
+
+muon_param_buckets = build_muon_param_buckets(orig_model) if master_process else None
 
 # -----------------------------------------------------------------------------
 # Initialize the DataLoaders for train/val
@@ -488,6 +552,8 @@ while True:
     # -------------------------------------------------------------------------
     # single training step
     # evaluate the gradient
+    log_train_metrics = master_process and (step % 100 == 0)
+    muon_param_snapshot = snapshot_muon_params(muon_param_buckets) if log_train_metrics else None
     synchronize()
     t0 = time.time()
     for micro_step in range(grad_accum_steps):
@@ -512,6 +578,8 @@ while True:
     synchronize()
     t1 = time.time()
     dt = t1 - t0
+    muon_metrics = compute_muon_delta_metrics(muon_param_buckets, muon_param_snapshot) if muon_param_snapshot is not None else {}
+    muon_optimizer_metrics = get_muon_optimizer_metrics(optimizer) if log_train_metrics else {}
     # -------------------------------------------------------------------------
 
     # logging (CPU action only)
@@ -541,12 +609,15 @@ while True:
             "total_training_flops": flops_so_far,
             "total_training_time": total_training_time,
             "train/loss": debiased_smooth_loss,
+            "train/loss_raw": train_loss_f,
             "train/lrm": lrm,
             "train/dt": dt,
             "train/tok_per_sec": tok_per_sec,
             "train/mfu": mfu,
             "train/epoch": epoch,
         }
+        log_data.update(muon_optimizer_metrics)
+        log_data.update(muon_metrics)
         wandb_run.log(log_data)
 
     # state update

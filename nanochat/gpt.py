@@ -345,22 +345,56 @@ class GPT(nn.Module):
             'total': total,
         }
 
-    def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02, weight_decay=0.0, adam_betas=(0.8, 0.95), scalar_lr=0.5):
+    @staticmethod
+    def _get_muon_role(name, param=None):
+        if name.endswith(("attn.c_q.weight", "attn.c_k.weight", "attn.c_v.weight")):
+            return "attn_qkv"
+        if name.endswith("attn.c_proj.weight"):
+            return "attn_proj"
+        if name.endswith("mlp.c_fc.weight"):
+            return "mlp_fc"
+        if name.endswith("mlp.c_proj.weight"):
+            return "mlp_proj"
+        if param is not None and param.ndim >= 2:
+            return "default"
+        raise ValueError(f"Unknown Muon parameter role for {name}")
+
+    def setup_optimizer(
+        self,
+        unembedding_lr=0.004,
+        embedding_lr=0.2,
+        matrix_lr=0.02,
+        weight_decay=0.0,
+        adam_betas=(0.8, 0.95),
+        scalar_lr=0.5,
+        muon_lr_muls=None,
+    ):
         model_dim = self.config.n_embd
         ddp, rank, local_rank, world_size = get_dist_info()
 
         # Separate out all parameters into groups
-        matrix_params = list(self.transformer.h.parameters())
+        matrix_named_params = list(self.transformer.h.named_parameters())
         value_embeds_params = list(self.value_embeds.parameters())
         embedding_params = list(self.transformer.wte.parameters())
         lm_head_params = list(self.lm_head.parameters())
         resid_params = [self.resid_lambdas]
         x0_params = [self.x0_lambdas]
-        assert len(list(self.parameters())) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params)
+        assert len(list(self.parameters())) == len(matrix_named_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params)
 
         # Scale the LR for the AdamW parameters by ∝1/√dmodel (tuned for 768 dim model)
         dmodel_lr_scale = (model_dim / 768) ** -0.5
         print0(f"Scaling the LR for the AdamW parameters ∝1/√({model_dim}/768) = {dmodel_lr_scale:.6f}")
+        expected_muon_roles = {"attn_qkv", "attn_proj", "mlp_fc", "mlp_proj"}
+        if muon_lr_muls is None:
+            muon_lr_muls = dict(attn_qkv=1.0, attn_proj=1.0, mlp_fc=1.0, mlp_proj=1.0)
+        assert set(muon_lr_muls) == expected_muon_roles, f"muon_lr_muls must have keys {expected_muon_roles}"
+        print0(
+            "Muon LR multipliers: "
+            f"attn_qkv={muon_lr_muls['attn_qkv']:.3f}, "
+            f"attn_proj={muon_lr_muls['attn_proj']:.3f}, "
+            f"mlp_fc={muon_lr_muls['mlp_fc']:.3f}, "
+            f"mlp_proj={muon_lr_muls['mlp_proj']:.3f}"
+        )
 
         # Build param_groups with all required fields explicit
         param_groups = [
@@ -371,11 +405,21 @@ class GPT(nn.Module):
             dict(kind='adamw', params=resid_params, lr=scalar_lr * 0.01, betas=adam_betas, eps=1e-10, weight_decay=0.0),
             dict(kind='adamw', params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),  # higher beta1 for x0
         ]
-        # Muon groups (matrix params, grouped by shape for stacking)
-        for shape in sorted({p.shape for p in matrix_params}):
-            group_params = [p for p in matrix_params if p.shape == shape]
+        # Muon groups (matrix params, grouped by role for stacking)
+        grouped_muon_params = {}
+        for name, param in matrix_named_params:
+            role = self._get_muon_role(name, param)
+            grouped_muon_params.setdefault(role, []).append(param)
+
+        role_order = ("attn_qkv", "attn_proj", "mlp_fc", "mlp_proj", "default")
+        for role in role_order:
+            group_params = grouped_muon_params.get(role, [])
+            if not group_params:
+                continue
+            shape = group_params[0].shape
+            assert all(param.shape == shape for param in group_params), f"Muon role {role} has inconsistent shapes"
             param_groups.append(dict(
-                kind='muon', params=group_params, lr=matrix_lr,
+                kind='muon', role=role, params=group_params, lr=matrix_lr, lr_mul=muon_lr_muls.get(role, 1.0),
                 momentum=0.95, ns_steps=5, beta2=0.95, weight_decay=weight_decay,
             ))
 
