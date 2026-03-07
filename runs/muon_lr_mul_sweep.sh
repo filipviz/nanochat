@@ -14,7 +14,7 @@ WANDB_RUN="${WANDB_RUN:-muon_lr_mul_${LABEL}}"
 
 # Setup constants
 TOKENIZER_SHARDS=8
-TRAIN_SHARDS=128
+TRAIN_SHARDS=170
 
 # Sweep configs: "config_id matrix_lr attn_qkv attn_proj mlp_fc mlp_proj"
 CONFIGS=(
@@ -40,7 +40,7 @@ log() {
 }
 
 count_shards() {
-    local data_dir="$NANOCHAT_BASE_DIR/base_data"
+    local data_dir="$NANOCHAT_BASE_DIR/base_data_climbmix"
     if [ ! -d "$data_dir" ]; then
         echo "0"
         return
@@ -88,6 +88,7 @@ if has_tokenizer; then
 else
     log "Training tokenizer..."
     python -m scripts.tok_train --max-chars=2000000000 --vocab-size=32768
+    python -m scripts.tok_eval
 fi
 
 if [ -n "$DATASET_DOWNLOAD_PID" ]; then
