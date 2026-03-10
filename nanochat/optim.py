@@ -87,6 +87,15 @@ polar_express_coeffs = [
     (2.3465413258596377, -1.7097828382687081, 0.42323551169305323),
 ]
 
+def muon_shape_adjustment(shape: torch.Size, use_symmetric_fix: bool = True) -> float:
+    """Shape-based LR scaling for Muon, with an option to reproduce pre-fix behavior."""
+    if not use_symmetric_fix:
+        return max(1.0, shape[-2] / shape[-1]) ** 0.5
+    m, n = shape[-2], shape[-1]
+    if m < n:
+        m, n = n, m
+    return (m / n) ** 0.5
+
 @torch.compile(dynamic=False, fullgraph=True)
 def muon_step_fused(
     stacked_grads: Tensor,          # (12, 768, 3072) - stacked gradients
@@ -257,11 +266,7 @@ class MuonAdamW(torch.optim.Optimizer):
         stacked_grads = torch.stack([p.grad for p in params])
         stacked_params = torch.stack(params)
 
-        # Scale the Muon lr to maintain the effective update RMS across shapes
-        m, n = shape[-2], shape[-1]
-        if m < n:
-            m, n = n, m
-        shape_adjustment = (m / n) ** 0.5
+        shape_adjustment = muon_shape_adjustment(shape, group.get("muon_shape_lr_fix", True))
 
         # Fill all the 0-D tensors with current values
         self._muon_momentum_t.fill_(group["momentum"])
@@ -481,11 +486,7 @@ class DistMuonAdamW(torch.optim.Optimizer):
             owned_params = [params[start_idx + i] for i in range(num_owned)]
             stacked_owned = torch.stack(owned_params)
 
-            # Scale the Muon lr to maintain the effective update RMS across shapes
-            m, n = shape[-2], shape[-1]
-            if m < n:
-                m, n = n, m
-            shape_adjustment = (m / n) ** 0.5
+            shape_adjustment = muon_shape_adjustment(shape, group.get("muon_shape_lr_fix", True))
 
             # Fill 0-D tensors and run fused kernel
             self._muon_momentum_t.fill_(group["momentum"])
