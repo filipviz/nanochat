@@ -39,6 +39,7 @@ print_banner()
 # -----------------------------------------------------------------------------
 # CLI arguments
 parser = argparse.ArgumentParser(description="Pretrain base model")
+WANDB_WATCH_RUN = "muon_fix_d12_baseline_watch"
 # Logging
 parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
 parser.add_argument("--wandb-project", type=str, default="nanochat", help="wandb project name")
@@ -394,6 +395,9 @@ else:
         total_tokens=total_tokens,
     )
     wandb_run = wandb.init(project=args.wandb_project, name=args.run, config=user_config | realized_config)
+    if args.run == WANDB_WATCH_RUN:
+        print0(f"Enabling wandb.watch for run '{WANDB_WATCH_RUN}'")
+        wandb.watch(orig_model, log="all", log_freq=100)
 
 # -----------------------------------------------------------------------------
 # Training loop
